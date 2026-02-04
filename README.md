@@ -1,4 +1,5 @@
-<img width="1593" height="1068" alt="image" src="https://github.com/user-attachments/assets/c8d4c849-acd5-4446-b8a7-588d93f15452" />
+
+https://github.com/user-attachments/assets/944b7933-3499-4864-b733-7c111c4a0505
 
 ## `./workq`
 
