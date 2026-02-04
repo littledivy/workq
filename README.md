@@ -1,3 +1,5 @@
+<img width="1593" height="1068" alt="image" src="https://github.com/user-attachments/assets/c8d4c849-acd5-4446-b8a7-588d93f15452" />
+
 ## `./workq`
 
 workq spawns fast claude tmux sessions in swarms and provides a way to manage it
