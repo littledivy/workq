@@ -1,9 +1,10 @@
-workq spwans fast claude sessions in swarms
-
 ## `./workq`
 
-generic template-based claude spawner. one task runs claude directly.
-multiple tasks spawn a tmux session with one window per task.
+workq spawns fast claude tmux sessions in swarms and provides a way to manage it
+remotely via web.
+
+generic template-based claude spawner. one task runs claude directly. multiple
+tasks spawn a tmux session with one window per task.
 
 ```
 ./workq "fix the off-by-one in parser.ts"
@@ -13,7 +14,8 @@ multiple tasks spawn a tmux session with one window per task.
 ./workq --print -t template.md -f tasks.txt
 ```
 
-template variables: `{{task}}`, `{{output}}`, `{{i}}`, `{{n}}`, `{{cwd}}`, `{{task_slug}}`.
+template variables: `{{task}}`, `{{output}}`, `{{i}}`, `{{n}}`, `{{cwd}}`,
+`{{task_slug}}`.
 
 flags:
 
@@ -30,9 +32,8 @@ flags:
 
 ## `./workq-rampage`
 
-worktree version of workq. each task gets its own git worktree and
-branch, then delegates to workq for the swarm. run it from inside
-a git repo.
+worktree version of workq. each task gets its own git worktree and branch, then
+delegates to workq for the swarm. run it from inside a git repo.
 
 ```
 ./workq-rampage task1 task2 task3
@@ -49,16 +50,16 @@ extra flags on top of workq:
 
 ## web ui
 
-monitors all tmux sessions from the browser. live-updating grid of panes,
-click to open an interactive terminal, type into panes, kill sessions.
+monitors all tmux sessions from the browser. live-updating grid of panes, click
+to open an interactive terminal, type into panes, kill sessions.
 
 ```
 nix develop
 deno task dev
 ```
 
-open http://localhost:8080. or without nix, just `deno task start`
-with deno and tmux in PATH.
+open http://localhost:8080. or without nix, just `deno task start` with deno and
+tmux in PATH.
 
 `PORT` and `TMUX_BIN` env vars available if needed.
 
