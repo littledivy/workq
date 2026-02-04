@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""workq - spawn claude sessions from templates.
+
+  workq "fix the bug in auth.ts"
+  workq -t template.md task1 task2 task3
+  workq -t template.md -f tasks.txt
+  workq -t template.md -e "npm test {{task}}" -f tasks.txt
+
+One task = single claude session.
+Multiple tasks = parallel sessions in tmux.
+
+Templates use {{task}}, {{output}}, {{i}}, {{n}}, {{cwd}}, {{task_slug}}.
+"""
+
+import argparse
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def slugify(name):
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+
+
+def render(template, task, index=0, output="", cwd=""):
+    return (
+        template
+        .replace("{{task}}", task)
+        .replace("{{task_slug}}", slugify(task))
+        .replace("{{output}}", output)
+        .replace("{{i}}", str(index))
+        .replace("{{n}}", str(index + 1))
+        .replace("{{cwd}}", cwd)
+    )
+
+
+def run_pre(cmd, task, cwd):
+    rendered = render(cmd, task, cwd=cwd)
+    print(f"[workq] exec: {rendered}")
+    proc = subprocess.run(
+        rendered, shell=True, cwd=cwd,
+        capture_output=True, text=True,
+    )
+    out = (proc.stdout + "\n" + proc.stderr).strip()
+    if len(out) > 12000:
+        out = out[:5000] + "\n\n... [trimmed] ...\n\n" + out[-5000:]
+    return out
+
+
+def build_claude_args(args):
+    cmd = ["claude"]
+    if args.yes:
+        cmd.append("--dangerously-skip-permissions")
+    if args.model:
+        cmd.extend(["--model", args.model])
+    return cmd
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Spawn claude sessions from templates.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument("tasks", nargs="*", help="task names, or a prompt string")
+    p.add_argument("-t", "--template", help="prompt template file")
+    p.add_argument("-e", "--exec", dest="pre", help="pre-command per task (output -> {{output}})")
+    p.add_argument("-d", "--dir", default=".", help="working directory (default: .)")
+    p.add_argument("-D", "--dir-template", dest="dir_tpl", help="per-task directory template (e.g., worktrees/{{task_slug}})")
+    p.add_argument("-f", "--file", help="read tasks from file, one per line")
+    p.add_argument("-s", "--session", default="workq", help="tmux session name (default: workq)")
+    p.add_argument("-y", "--yes", action="store_true", help="pass --dangerously-skip-permissions")
+    p.add_argument("--model", help="claude model")
+    p.add_argument("--setup", help="shell commands to run before claude in each tmux window")
+    p.add_argument("--print", action="store_true", dest="dry", help="print rendered prompts, don't run")
+    args = p.parse_args()
+
+    # collect tasks
+    tasks = list(args.tasks)
+    if args.file:
+        with open(args.file) as f:
+            tasks.extend(
+                line.strip() for line in f
+                if line.strip() and not line.startswith("#")
+            )
+    if not tasks:
+        p.print_help()
+        sys.exit(1)
+
+    # load template
+    template = "{{task}}"
+    if args.template:
+        with open(args.template) as f:
+            template = f.read()
+
+    base_cwd = os.path.abspath(args.dir)
+
+    # render prompts
+    prompts = []  # (task, prompt, task_cwd)
+    for i, task in enumerate(tasks):
+        if args.dir_tpl:
+            task_cwd = os.path.abspath(render(args.dir_tpl, task, i, "", base_cwd))
+        else:
+            task_cwd = base_cwd
+
+        output = ""
+        if args.pre:
+            pre_cwd = task_cwd if os.path.isdir(task_cwd) else base_cwd
+            output = run_pre(args.pre, task, pre_cwd)
+        prompt = render(template, task, i, output, task_cwd)
+        prompts.append((task, prompt, task_cwd))
+
+    # dry run
+    if args.dry:
+        for task, prompt, task_cwd in prompts:
+            print(f"--- {task} (in {task_cwd}) ---")
+            print(prompt)
+            print()
+        return
+
+    # single task: exec directly
+    if len(prompts) == 1:
+        task, prompt, task_cwd = prompts[0]
+        os.chdir(task_cwd)
+        if args.setup:
+            prompt_file = os.path.join(tempfile.gettempdir(), "workq-single.prompt")
+            with open(prompt_file, "w") as f:
+                f.write(prompt)
+            claude_base = shlex.join(build_claude_args(args))
+            cmd = f'{args.setup}; exec {claude_base} "$(cat {shlex.quote(prompt_file)})"'
+            os.execvp("sh", ["sh", "-c", cmd])
+        else:
+            claude = build_claude_args(args)
+            claude.append(prompt)
+            os.execvp("claude", claude)
+
+    # multiple tasks: tmux swarm
+    if not shutil.which("tmux"):
+        print("[workq] tmux is required for multiple tasks", file=sys.stderr)
+        sys.exit(1)
+
+    prompt_dir = os.path.join(tempfile.gettempdir(), f"workq-{args.session}")
+    os.makedirs(prompt_dir, exist_ok=True)
+
+    subprocess.run(["tmux", "kill-session", "-t", args.session], capture_output=True)
+
+    claude_base = shlex.join(build_claude_args(args))
+    setup = f"{args.setup}; " if args.setup else ""
+    first = True
+
+    for task, prompt, task_cwd in prompts:
+        slug = slugify(task)
+        prompt_file = os.path.join(prompt_dir, f"{slug}.prompt")
+        with open(prompt_file, "w") as f:
+            f.write(prompt)
+
+        shell_cmd = (
+            f"{setup}"
+            f"cd {shlex.quote(task_cwd)} && "
+            f"{claude_base} \"$(cat {shlex.quote(prompt_file)})\""
+        )
+
+        tmux_args = (
+            ["tmux", "new-session", "-d", "-s", args.session, "-n", slug, shell_cmd]
+            if first else
+            ["tmux", "new-window", "-t", args.session, "-n", slug, shell_cmd]
+        )
+        subprocess.run(tmux_args, check=True)
+        first = False
+
+    n = len(prompts)
+    print(f"[workq] {n} sessions in tmux '{args.session}'")
+    print(f"[workq] attach: tmux attach -t {args.session}")
+    print(f"[workq] web:    deno task dev")
+
+
+if __name__ == "__main__":
+    main()

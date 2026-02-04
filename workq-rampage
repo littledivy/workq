@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""workq-rampage - git worktree swarm.
+
+Like workq, but each task gets its own git worktree and branch.
+Creates worktrees, then delegates to workq for the claude swarm.
+
+  ./workq-rampage task1 task2 task3
+  ./workq-rampage -t template.md -f tasks.txt
+  ./workq-rampage -e "cargo test -- --filter {{task}}" task1 task2
+
+Worktrees are created under .worktrees/<session>/ in the repo root.
+Branches are named <session>/<task_slug>.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+
+
+def slugify(name):
+    return "".join(c if c.isalnum() or c in "-_" else "_" for c in name)
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Git worktree swarm with workq.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__,
+    )
+    p.add_argument("tasks", nargs="*", help="task names")
+    p.add_argument("-t", "--template", help="prompt template file")
+    p.add_argument("-e", "--exec", dest="pre", help="pre-command per task")
+    p.add_argument("-f", "--file", help="read tasks from file")
+    p.add_argument("-s", "--session", default="rampage", help="tmux session name (default: rampage)")
+    p.add_argument("-y", "--yes", action="store_true", help="pass --dangerously-skip-permissions")
+    p.add_argument("--model", help="claude model")
+    p.add_argument("--setup", help="shell setup per tmux window")
+    p.add_argument("--base", default=".worktrees", help="worktree base dir (default: .worktrees)")
+    p.add_argument("--print", dest="dry", action="store_true", help="dry run")
+    args = p.parse_args()
+
+    # collect tasks
+    tasks = list(args.tasks)
+    if args.file:
+        with open(args.file) as f:
+            tasks.extend(
+                line.strip() for line in f
+                if line.strip() and not line.startswith("#")
+            )
+    if not tasks:
+        p.print_help()
+        sys.exit(1)
+
+    # find repo root
+    try:
+        repo_root = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip()
+    except subprocess.CalledProcessError:
+        print("[rampage] not in a git repo", file=sys.stderr)
+        sys.exit(1)
+
+    wt_base = os.path.join(repo_root, args.base, args.session)
+    os.makedirs(wt_base, exist_ok=True)
+
+    # prune stale worktrees
+    subprocess.run(["git", "worktree", "prune"], cwd=repo_root)
+
+    # create worktrees
+    for task in tasks:
+        slug = slugify(task)
+        wt_path = os.path.join(wt_base, slug)
+        branch = f"{args.session}/{slug}"
+
+        if os.path.isdir(wt_path):
+            print(f"[rampage] reusing worktree: {slug}")
+            continue
+
+        print(f"[rampage] creating worktree: {slug}")
+        result = subprocess.run(
+            ["git", "worktree", "add", "-b", branch, wt_path, "HEAD"],
+            cwd=repo_root, capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            # branch might already exist
+            result = subprocess.run(
+                ["git", "worktree", "add", wt_path, branch],
+                cwd=repo_root, capture_output=True, text=True,
+            )
+            if result.returncode != 0:
+                print(f"[rampage] failed to create worktree: {slug}", file=sys.stderr)
+                print(result.stderr, file=sys.stderr)
+                sys.exit(1)
+
+    # delegate to workq
+    workq = os.path.join(os.path.dirname(os.path.abspath(__file__)), "workq")
+    cmd = [workq]
+    cmd.extend(["-D", os.path.join(wt_base, "{{task_slug}}")])
+    cmd.extend(["-s", args.session])
+    if args.template:
+        cmd.extend(["-t", args.template])
+    if args.pre:
+        cmd.extend(["-e", args.pre])
+    if args.yes:
+        cmd.append("-y")
+    if args.model:
+        cmd.extend(["--model", args.model])
+    if args.setup:
+        cmd.extend(["--setup", args.setup])
+    if args.dry:
+        cmd.append("--print")
+    cmd.extend(tasks)
+
+    os.execvp(cmd[0], cmd)
+
+
+if __name__ == "__main__":
+    main()
